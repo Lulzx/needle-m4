@@ -3,16 +3,12 @@ import pickle
 import re
 import sys
 
-import jax
-import jax.numpy as jnp
 import numpy as np
 
-from .tokenizer import get_tokenizer, BOS_ID, EOS_ID, PAD_ID
+from .tokenizer import get_tokenizer
 from .architecture import SimpleAttentionNetwork, TransformerConfig
 
 CHECKPOINT_FORMAT_VERSION = 2
-
-_decode_fn_cache = {}
 
 
 def average_checkpoints(paths, out):
@@ -97,116 +93,59 @@ def load_checkpoint(path, return_run=False):
     return ckpt["params"], config
 
 
-def _get_decode_fn(model, buf_len):
-    key = (id(model), buf_len)
-    if key not in _decode_fn_cache:
-        @jax.jit
-        def decode_fn(params, tokens):
-            return model.apply({"params": params}, tokens)
-        _decode_fn_cache[key] = decode_fn
-    return _decode_fn_cache[key]
-
-
-def _step_stats(step_logits):
-    logp = jax.nn.log_softmax(step_logits.astype(jnp.float32), axis=-1)
-    p = jnp.exp(logp)
-    chosen = jnp.max(p, axis=-1)
-    entropy = -jnp.sum(p * logp, axis=-1)
-    return np.asarray(chosen), np.asarray(entropy)
-
-
 def batch_generate(model, params, tokenizer, prompts, max_new_tokens=96,
                    return_signals=False):
-    enc = [([BOS_ID] + tokenizer.encode(p))[:model.config.max_seq_len - 1] for p in prompts]
-    plens = [len(e) for e in enc]
-    buf_len = min(model.config.max_seq_len,
-                  -(-(max(plens) + max_new_tokens) // BUF_BUCKET) * BUF_BUCKET)
-    B = len(prompts)
-    buffer = np.full((B, buf_len), PAD_ID, dtype=np.int32)
-    for i, e in enumerate(enc):
-        buffer[i, :plens[i]] = e[:buf_len]
-    decode_fn = _get_decode_fn(model, buf_len)
-    params = jax.device_put(params)
+    """Generate a batch with one prompt prefill and incremental KV-cached decode.
 
-    done = [plens[i] >= buf_len for i in range(B)]
-    gen = [[] for _ in range(B)]
-    probs = [[] for _ in range(B)]
-    ents = [[] for _ in range(B)]
-    for pos in range(min(plens) - 1, buf_len - 1):
-        logits = decode_fn(params, jnp.asarray(buffer))
-        step = logits[:, pos]
-        nxt = np.asarray(jnp.argmax(step, axis=-1))
-        chosen_p, chosen_h = _step_stats(step) if return_signals else (None, None)
-        for i in range(B):
-            if done[i] or pos < plens[i] - 1:
-                continue
-            t = int(nxt[i])
-            if t == EOS_ID:
-                done[i] = True
-                continue
-            gen[i].append(t)
-            if return_signals:
-                probs[i].append(float(chosen_p[i]))
-                ents[i].append(float(chosen_h[i]))
-            buffer[i, pos + 1] = t
-            if len(gen[i]) >= max_new_tokens:
-                done[i] = True
-        if all(done):
-            break
+    The previous implementation ran ``model.apply`` over the entire padded
+    sequence once per generated token (and referenced a missing ``BUF_BUCKET``
+    constant).  The cached rollout projects the prompt once, then evaluates only
+    one token per step while retaining the historical return contract.
+    """
+    if not prompts:
+        return []
 
-    texts = [tokenizer.decode(g) for g in gen]
+    from .decode import batched_generate
+
+    texts, token_ids, logprobs, entropies = batched_generate(
+        model.config, params, tokenizer, prompts,
+        max_new_tokens=max_new_tokens,
+        return_entropies=True,
+    )
     if not return_signals:
         return texts
 
     out = []
-    for i in range(B):
-        pr = probs[i]
+    for text, tokens, token_logprobs, token_entropies in zip(
+            texts, token_ids, logprobs, entropies):
+        probs = np.exp(np.asarray(token_logprobs, dtype=np.float64)).tolist()
         out.append({
-            "text": texts[i],
-            "tokens": gen[i],
-            "token_probs": pr,
-            "token_entropies": ents[i],
-            "min_prob": min(pr) if pr else 0.0,
-            "mean_logprob": float(np.mean(np.log(np.clip(pr, 1e-12, 1.0)))) if pr else float("-inf"),
-            "max_entropy": max(ents[i]) if ents[i] else 0.0,
+            "text": text,
+            "tokens": tokens,
+            "token_probs": probs,
+            "token_entropies": token_entropies,
+            "min_prob": min(probs) if probs else 0.0,
+            "mean_logprob": float(np.mean(token_logprobs)) if token_logprobs else float("-inf"),
+            "max_entropy": max(token_entropies) if token_entropies else 0.0,
         })
     return out
 
 
 def generate(model, params, tokenizer, prompt, max_new_tokens=256, temperature=0.0,
              seed=0, stream=True):
-    prompt_ids = [BOS_ID] + tokenizer.encode(prompt)
-    buf_len = min(model.config.max_seq_len, len(prompt_ids) + max_new_tokens)
-    if len(prompt_ids) >= buf_len:
-        raise ValueError(f"Prompt ({len(prompt_ids)} tokens) does not fit in max_seq_len={model.config.max_seq_len}")
+    from .decode import batched_generate
 
-    buffer = jnp.full((1, buf_len), PAD_ID, dtype=jnp.int32)
-    buffer = buffer.at[0, :len(prompt_ids)].set(jnp.array(prompt_ids, dtype=jnp.int32))
-    decode_fn = _get_decode_fn(model, buf_len)
-    rng = jax.random.PRNGKey(seed)
-
-    generated = []
-    printed = ""
-    for pos in range(len(prompt_ids) - 1, buf_len - 1):
-        logits = decode_fn(params, buffer)[0, pos]
-        if temperature <= 0.0:
-            next_token = int(jnp.argmax(logits))
-        else:
-            rng, sample_rng = jax.random.split(rng)
-            next_token = int(jax.random.categorical(sample_rng, logits / temperature))
-        if next_token == EOS_ID:
-            break
-        generated.append(next_token)
-        buffer = buffer.at[0, pos + 1].set(next_token)
-        if stream:
-            text = tokenizer.decode(generated)
-            sys.stdout.write(text[len(printed):])
-            sys.stdout.flush()
-            printed = text
-
-    text = tokenizer.decode(generated)
+    texts, _, _ = batched_generate(
+        model.config, params, tokenizer, [prompt],
+        max_new_tokens=max_new_tokens,
+        temperature=temperature,
+        seed=seed,
+    )
+    text = texts[0]
     if stream:
-        sys.stdout.write(text[len(printed):] + "\n")
+        # The optimized rollout remains on-device until it completes.  Emitting
+        # once avoids a device synchronization and a tokenizer pass per token.
+        sys.stdout.write(text + "\n")
         sys.stdout.flush()
     return text
 

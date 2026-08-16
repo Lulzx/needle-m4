@@ -2,6 +2,10 @@
 
 # Needle 2
 
+> M4 Pro inference fork with an MLX reference path and optimized native Cactus
+> CQ prefill/decode backend. The original project is maintained by
+> [Cactus Compute](https://github.com/cactus-compute/needle).
+
 Needle 2 is an open 45M-parameter model for tool calling, device use and structured extraction. The whole model is a single 14MB binary that runs a full session in about 28MB of RAM. It is built on our Simple Attention Network findings, compressed to CQ2-bit with Cactus Quants, and baked into its own engine. On the benchmarks below, Needle 2 trades wins with other small models like FunctionGemma 270M, LFM2.5 230M and Apple FM, at 5x to 70x smaller, and 2 bits against their f16.
 
 This repository is the Python package: inference, LoRA fine-tuning, and export. `pip install cactus-needle`, describe your tools, and call them from Python. The inference engine is fetched once from Hugging Face and cached; there is nothing else to build, and offline setup for air gapped devices is covered in [doc/apis.md](doc/apis.md).
@@ -73,6 +77,52 @@ needle playground --weights my.cact    # a tuned model
 ```
 
 The server downloads and initializes the model before serving, so the first query is instant. The **Finetune on these tools** button runs the fine-tuning pipeline below from the UI and hands back a downloadable `.cact`.
+
+## Apple Silicon MLX inference
+
+The editable reference checkpoint can run directly on an Apple GPU through MLX. This path uses fused grouped-query attention, a KV cache, a compiled shape-polymorphic decode step, and MLX's fused Walsh-Hadamard transform.
+
+```sh
+pip install -e '.[mlx]'
+python run_mlx_examples.py                 # all 13 examples from cactuscompute.com/needle
+python run_mlx_examples.py --example home --show-raw
+python compare_mlx_engine.py               # same-device MLX vs shipped native engine
+```
+
+The comparison is end-to-end but intentionally not same-precision: MLX reads the official 86MB FP16 training checkpoint, while the shipped native engine reads the 14MB CQ2 deployment blob and applies its grammar and learned tool retrieval. The runner reports strict call/schema correctness alongside prefill speed, decode speed, wall latency, and peak backend memory so a faster invalid result does not count as a win.
+
+## M4 Pro native backend
+
+The experimental `native/` backend specializes the public Cactus CQ kernels for
+an 8-performance-core M4 Pro. It uses the checkpoint's trained mixed-precision
+deployment map (`embedding=4,mhc=4,default=2`), fused Q/K/V/gate projections,
+batched CQ prefill with Accelerate attention, an int8 mirrored sliding KV
+cache, and a low-latency persistent split for large GEMVs and decode attention.
+
+```sh
+git submodule update --init --recursive
+needle build checkpoints/needle2.pkl --out checkpoints/needle2-mixed.cact
+cmake -S native -B native/build
+cmake --build native/build -j8
+
+python run_native_fast_examples.py --strict
+python compare_native_decode.py --repeat 3
+```
+
+On the local 12-core M4 Pro / 24 GB machine, the matched 13-example comparison
+(three runs per example, 39/39 valid for both backends) measured 3,996.6 prefill
+tok/s versus 3,042.5 for the shipped engine (+31.4%), and 1,745.9 decode tok/s
+versus 1,562.6 (+11.7%). Results vary with thermals and background load; use
+the comparison script on the target machine instead of treating these numbers
+as portable.
+
+This path copies and patches source-available Cactus code at the pinned commit
+recorded in the submodule. Its opt-in persistent workers use four cores during
+active inference and back off when idle. Cactus's license is not an
+open-source license; this integration is for eligible individual use. See
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and
+[`third_party/cactus/LICENSE`](third_party/cactus/LICENSE) before redistributing
+or using it commercially.
 
 ## Fine-tuning
 

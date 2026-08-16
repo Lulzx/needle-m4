@@ -18,6 +18,7 @@ dependencies = [
 [project.optional-dependencies]
 gpu = ["jax[cuda12]"]
 metal = ["jax==0.4.38", "jaxlib==0.4.38", "jax-metal", "flax==0.10.2", "optax==0.2.4"]
+mlx = ["mlx>=0.32.0; platform_system == 'Darwin' and platform_machine == 'arm64'"]
 test = ["pytest", "pydantic"]
 
 [project.scripts]

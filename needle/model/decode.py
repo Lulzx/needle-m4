@@ -297,11 +297,13 @@ def _shard(x, nd):
 
 def _sample(last, rng, temperature):
     logp = jax.nn.log_softmax(last, axis=-1)
+    probs = jnp.exp(logp)
     nxt = jnp.where(temperature > 0,
                     jax.random.categorical(rng, last / jnp.maximum(temperature, 1e-6), axis=-1),
                     jnp.argmax(last, axis=-1)).astype(jnp.int32)
     tok_logp = jnp.take_along_axis(logp, nxt[:, None], axis=-1)[:, 0]
-    return nxt, tok_logp
+    entropy = -jnp.sum(probs * logp, axis=-1)
+    return nxt, tok_logp, entropy
 
 
 def _make_rollout(cfg, max_len, scan_len):
@@ -316,7 +318,7 @@ def _make_rollout(cfg, max_len, scan_len):
                                          flash=True, hist=hist, hist_valid=valid,
                                          sink=sink)
         rng, sk = jax.random.split(rng)
-        t0, lp0 = _sample(logits[:, -1], sk, temperature)
+        t0, lp0, h0 = _sample(logits[:, -1], sk, temperature)
 
         def body(carry, _):
             kc, vc, last, pos, rng, hist = carry
@@ -325,14 +327,15 @@ def _make_rollout(cfg, max_len, scan_len):
                                              pos, cos, sin, valid,
                                              hist=hist, hist_valid=valid, sink=sink)
             rng, sk = jax.random.split(rng)
-            tok, lp = _sample(logits[:, -1], sk, temperature)
-            return (kc, vc, tok, pos + 1, rng, hist), (tok, lp)
+            tok, lp, entropy = _sample(logits[:, -1], sk, temperature)
+            return (kc, vc, tok, pos + 1, rng, hist), (tok, lp, entropy)
 
         init = (kc, vc, t0, jnp.asarray(max_p, jnp.int32), rng, hist)
-        _, (toks, lps) = jax.lax.scan(body, init, None, length=scan_len)
+        _, (toks, lps, entropies) = jax.lax.scan(body, init, None, length=scan_len)
         toks = jnp.concatenate([t0[None], toks], axis=0)
         lps = jnp.concatenate([lp0[None], lps], axis=0)
-        return toks.T, lps.T
+        entropies = jnp.concatenate([h0[None], entropies], axis=0)
+        return toks.T, lps.T, entropies.T
     return rollout
 
 
@@ -348,9 +351,16 @@ def _rollout_fn(cfg, max_len, scan_len):
 
 
 def batched_generate(config, params, tokenizer, prompts, max_new_tokens=96,
-                     temperature=0.0, seed=0, pad_to=None, kv_window=0):
+                     temperature=0.0, seed=0, pad_to=None, kv_window=0,
+                     return_entropies=False):
     from .tokenizer import BOS_ID, EOS_ID, PAD_ID
     import numpy as _np
+
+    if not prompts:
+        empty = ([], [], [], []) if return_entropies else ([], [], [])
+        return empty
+    if max_new_tokens < 1:
+        raise ValueError("max_new_tokens must be at least 1")
 
     params = _f32(params)
     dcfg = decode_cfg(config, kv_window=kv_window)
@@ -365,13 +375,6 @@ def batched_generate(config, params, tokenizer, prompts, max_new_tokens=96,
     max_p = min(cap, pad_to) if pad_to else max(len(e) for e in enc)
     max_len = min(config.max_seq_len, max_p + max_new_tokens)
     scan_len = max(max_len - max_p - 1, 0)
-    if scan_len == 0:
-        raise ValueError(
-            f"longest prompt is {max_p} tokens, leaving no room for "
-            f"{max_new_tokens} new ones inside max_seq_len {config.max_seq_len} - "
-            f"the whole batch would generate a single token. Drop prompts longer "
-            f"than max_seq_len - max_new_tokens before calling.")
-
     buf = _np.full((B, max_p), PAD_ID, _np.int32)
     valid = _np.zeros((B, max_len), bool)
     sink = _np.zeros((B, max_len), bool)
@@ -389,17 +392,22 @@ def batched_generate(config, params, tokenizer, prompts, max_new_tokens=96,
     pr = jax.tree.map(lambda x: jnp.broadcast_to(x, (nd,) + x.shape), params)
     rollout = _rollout_fn(dcfg, max_len, scan_len)
     rngs = jax.random.split(jax.random.PRNGKey(seed), nd)
-    toks, lps = rollout(pr, _shard(jnp.asarray(buf), nd), _shard(jnp.asarray(valid), nd),
-                        _shard(jnp.asarray(sink), nd), cos, sin, rngs,
-                        jnp.asarray(temperature, jnp.float32))
+    toks, lps, entropies = rollout(
+        pr, _shard(jnp.asarray(buf), nd), _shard(jnp.asarray(valid), nd),
+        _shard(jnp.asarray(sink), nd), cos, sin, rngs,
+        jnp.asarray(temperature, jnp.float32))
     toks = _np.asarray(toks).reshape(B, -1)
     lps = _np.asarray(lps).reshape(B, -1)
+    entropies = _np.asarray(entropies).reshape(B, -1)
 
     keep = _np.cumprod(toks != EOS_ID, axis=1).astype(bool)
-    texts, out_ids, out_lps = [], [], []
+    texts, out_ids, out_lps, out_entropies = [], [], [], []
     for b in range(n_real):
         ids = toks[b][keep[b]].tolist()
         out_ids.append(ids)
         out_lps.append(lps[b][keep[b]].tolist())
+        out_entropies.append(entropies[b][keep[b]].tolist())
         texts.append(tokenizer.decode(ids))
+    if return_entropies:
+        return texts, out_ids, out_lps, out_entropies
     return texts, out_ids, out_lps

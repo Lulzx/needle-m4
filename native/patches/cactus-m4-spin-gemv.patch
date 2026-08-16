@@ -1,0 +1,168 @@
+diff --git a/src/matmul.cpp b/src/matmul.cpp
+index b22a7bc3..d3bf6735 100644
+--- a/src/matmul.cpp
++++ b/src/matmul.cpp
+@@ -1726,7 +1726,10 @@ void cactus_quant_matmul(
+             }
+         };
+ 
+-        if (num_threads <= 1) {
++        static const bool use_spin_gemv = std::getenv("CACTUS_SPIN_GEMV") != nullptr;
++        if (use_spin_gemv && N_blocks >= 128) {
++            CactusThreading::get_spin_gemv_pool().run(N_blocks, process_blocks);
++        } else if (num_threads <= 1) {
+             process_blocks(0, N_blocks);
+         } else {
+             pool.enqueue_n_threads(N_blocks, num_threads, process_blocks);
+@@ -1763,23 +1766,23 @@ void cactus_quant_matmul(
+ 
+     constexpr size_t TILE_M = 8;
+ 
+-    struct ExpandEntry {
+-        uint64_t fingerprint = 0;
+-        std::vector<int8_t> weights;
+-        std::vector<float> norms;
+-    };
+-    static std::mutex s_expand_mutex;
+-    static std::unordered_map<const void*, ExpandEntry> s_expand_cache;
+-    const size_t packed_bytes = static_cast<size_t>(W->N) * num_groups * pgb;
+-    uint64_t fp = 1469598103934665603ull;
+-    auto fp_mix = [&fp](uint64_t v) { fp ^= v; fp *= 1099511628211ull; };
+-    fp_mix(bits); fp_mix(W->K); fp_mix(W->N); fp_mix(gs);
+-    const uint8_t* pb = static_cast<const uint8_t*>(W->packed_indices);
+-    for (size_t i = 0; i < 64 && i < packed_bytes; ++i) fp_mix(pb[i]);
+-    for (size_t i = packed_bytes > 64 ? packed_bytes - 64 : 0; i < packed_bytes; ++i) fp_mix(pb[i]);
+-    const int8_t* w_il;
+-    const float* n_f32;
+-    {
++    const int8_t* w_il = W->expanded;
++    const float* n_f32 = W->norm_f32;
++    if (!has_expanded_layout) {
++        struct ExpandEntry {
++            uint64_t fingerprint = 0;
++            std::vector<int8_t> weights;
++            std::vector<float> norms;
++        };
++        static std::mutex s_expand_mutex;
++        static std::unordered_map<const void*, ExpandEntry> s_expand_cache;
++        const size_t packed_bytes = static_cast<size_t>(W->N) * num_groups * pgb;
++        uint64_t fp = 1469598103934665603ull;
++        auto fp_mix = [&fp](uint64_t v) { fp ^= v; fp *= 1099511628211ull; };
++        fp_mix(bits); fp_mix(W->K); fp_mix(W->N); fp_mix(gs);
++        const uint8_t* pb = static_cast<const uint8_t*>(W->packed_indices);
++        for (size_t i = 0; i < 64 && i < packed_bytes; ++i) fp_mix(pb[i]);
++        for (size_t i = packed_bytes > 64 ? packed_bytes - 64 : 0; i < packed_bytes; ++i) fp_mix(pb[i]);
+         std::lock_guard<std::mutex> lock(s_expand_mutex);
+         auto& entry = s_expand_cache[W->packed_indices];
+         if (entry.weights.empty() || entry.fingerprint != fp) {
+diff --git a/src/threading.h b/src/threading.h
+index c53b7b8d..3033be47 100644
+--- a/src/threading.h
++++ b/src/threading.h
+@@ -29,6 +29,7 @@
+ #include <string>
+ #include <cstdio>
+ #include <cstdlib>
++#include <array>
+ 
+ constexpr size_t NEON_VECTOR_SIZE = 16;
+ constexpr size_t STREAMING_STORE_THRESHOLD = 32768;
+@@ -177,6 +178,73 @@ inline float16x8_t apply_f32_op_on_f16x8(float16x8_t v, F32x4Op op) {
+ 
+ namespace CactusThreading {
+ 
++    // Low-latency fixed fan-out for sub-millisecond desktop decode GEMVs.
++    // Unlike ThreadPool, this avoids a mutex/condition-variable round trip on
++    // every transformer layer. It is opt-in because the helpers busy-wait.
++    class SpinGemvPool {
++        static constexpr size_t HELPERS = 3;
++        std::array<std::thread, HELPERS> workers_;
++        std::function<void(size_t, size_t)> task_;
++        std::atomic<uint64_t> epoch_{0};
++        std::atomic<size_t> done_{0};
++        std::atomic<bool> stop_{false};
++        size_t total_{0};
++
++        static inline void relax() {
++#if defined(__aarch64__)
++            __asm__ __volatile__("yield");
++#else
++            std::this_thread::yield();
++#endif
++        }
++
++        void worker(size_t index) {
++            uint64_t seen = 0;
++            size_t idle_spins = 0;
++            while (!stop_.load(std::memory_order_relaxed)) {
++                uint64_t current = epoch_.load(std::memory_order_acquire);
++                if (current == seen) {
++                    if (++idle_spins < (1u << 24)) relax();
++                    else epoch_.wait(seen, std::memory_order_relaxed);
++                    continue;
++                }
++                idle_spins = 0;
++                seen = current;
++                const size_t parts = HELPERS + 1;
++                const size_t begin = total_ * (index + 1) / parts;
++                const size_t end = total_ * (index + 2) / parts;
++                task_(begin, end);
++                done_.fetch_add(1, std::memory_order_release);
++            }
++        }
++
++    public:
++        SpinGemvPool() {
++            for (size_t i = 0; i < HELPERS; ++i)
++                workers_[i] = std::thread([this, i] { worker(i); });
++        }
++        ~SpinGemvPool() {
++            stop_.store(true, std::memory_order_relaxed);
++            epoch_.fetch_add(1, std::memory_order_release);
++            epoch_.notify_all();
++            for (auto& worker : workers_) if (worker.joinable()) worker.join();
++        }
++        template<typename F> void run(size_t total, F&& task) {
++            task_ = std::forward<F>(task);
++            total_ = total;
++            done_.store(0, std::memory_order_relaxed);
++            epoch_.fetch_add(1, std::memory_order_release);
++            epoch_.notify_all();
++            task_(0, total / (HELPERS + 1));
++            while (done_.load(std::memory_order_acquire) != HELPERS) relax();
++        }
++    };
++
++    inline SpinGemvPool& get_spin_gemv_pool() {
++        static SpinGemvPool pool;
++        return pool;
++    }
++
+ #if defined(__ANDROID__)
+     static constexpr size_t ANDROID_DYNAMIC_CHUNK_MULTIPLIER = 16;
+     class ThreadPool;
+@@ -683,6 +751,12 @@ namespace CactusThreading {
+     template<typename WorkFunc>
+     TaskHandle parallel_for(size_t total_work, ParallelConfig config, WorkFunc work_func, bool wait = true) {
++        static const bool use_spin_parallel = std::getenv("CACTUS_SPIN_GEMV") != nullptr;
++        if (wait && use_spin_parallel && total_work == 8
++                && config.min_work_gate == Thresholds::ATTENTION.min_work_gate) {
++            get_spin_gemv_pool().run(total_work, work_func);
++            return TaskHandle(false);
++        }
+         const size_t num_threads = get_optimal_thread_count(total_work, config);
+         TaskHandle handle(!wait);
+ 
+         if (num_threads == 1) {
+@@ -765,6 +839,11 @@ namespace CactusThreading {
+ 
+     template<typename WorkFunc>
+     void parallel_gemm_tiles(size_t M, size_t total_tiles, WorkFunc work_func) {
++        static const bool use_spin_gemm = std::getenv("CACTUS_SPIN_GEMV") != nullptr;
++        if (use_spin_gemm && M > 1 && total_tiles >= 8) {
++            get_spin_gemv_pool().run(total_tiles, work_func);
++            return;
++        }
+         auto& pool = get_thread_pool();
+ 
+         size_t override = get_gemm_thread_override();
